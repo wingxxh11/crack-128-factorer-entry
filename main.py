@@ -7,15 +7,30 @@ from math import gcd, isqrt, prod
 # (the product of each block of 32 primes below 1000), which the
 # C implementation of gcd handles far faster than a Python trial
 # division loop.  Primality is decided by deterministic
-# Miller-Rabin base sets chosen by size.  Composite remainders
-# are factored eight at a time by running Brent's Pollard rho on
-# the product of the group: one big-integer iteration advances
-# the rho sequence modulo every member at once (its projections
-# are the individual sequences), and a batched gcd reveals a
-# factor of whichever member collides first.  The Brent phase
-# schedule is kept across extractions, so the total number of
-# iterations tracks the hardest member of the group rather than
-# the sum over members.
+# Miller-Rabin base sets chosen by size.
+#
+# Two pre-stages then remove composite remainders cheaply before
+# Pollard rho, because rho time for a packed group tracks its
+# hardest member: every member removed shrinks the number of
+# groups.  First, when at least sixteen large composites remain,
+# a remainder tree against the primorial of the primes below
+# 30000 finds every remainder sharing a factor below 30000 in
+# one batch (Bernstein's batch factoring): the primorial is
+# reduced modulo the product tree of the remainders, so the
+# large division is shared instead of repeated per number.
+# Second, a packed Pollard p-1 stage raises 2 to the exponent
+# lcm(1..2000) modulo the product of each group of eight
+# composites in one C-implemented pow, revealing any factor p
+# whose p-1 is 2000-powersmooth.
+#
+# Remaining composites are factored eight at a time by running
+# Brent's Pollard rho on the product of the group: one
+# big-integer iteration advances the rho sequence modulo every
+# member at once (its projections are the individual sequences),
+# and a batched gcd reveals a factor of whichever member
+# collides first.  The Brent phase schedule is kept across
+# extractions, so the total number of iterations tracks the
+# hardest member of the group rather than the sum over members.
 
 
 def prime_chunks(limit=1000, width=32):
@@ -82,6 +97,63 @@ def strip_small(number, factors):
                         factors.append(prime)
                         number //= prime
     return number
+
+
+def primes_upto(limit):
+    sieve = bytearray(b"\x01") * (limit + 1)
+    sieve[0:2] = b"\x00\x00"
+    for value in range(2, isqrt(limit) + 1):
+        if sieve[value]:
+            sieve[value * value::value] = (
+                b"\x00" * len(sieve[value * value::value]))
+    return [value for value in range(limit + 1) if sieve[value]]
+
+
+def balanced_prod(values):
+    level = list(values)
+    while len(level) > 1:
+        level = [level[i] * level[i + 1] if i + 1 < len(level)
+                 else level[i] for i in range(0, len(level), 2)]
+    return level[0] if level else 1
+
+
+def batch_small_gcds(numbers):
+    # gcd(number, primorial of primes below 30000) for each
+    # number, via a remainder tree over the numbers' product
+    # tree.  A result above 1 is the product of the distinct
+    # prime factors below 30000; splitting the number into that
+    # gcd and the quotient keeps every factor, with multiplicity
+    # recovered when both parts are factored.
+    primorial = balanced_prod(primes_upto(30000))
+    level = list(numbers)
+    tree = [level]
+    while len(level) > 1:
+        level = [level[i] * level[i + 1] if i + 1 < len(level)
+                 else level[i] for i in range(0, len(level), 2)]
+        tree.append(level)
+    remainders = [primorial % tree[-1][0]]
+    for depth in range(len(tree) - 1, 0, -1):
+        children = tree[depth - 1]
+        narrowed = []
+        for index, remainder in enumerate(remainders):
+            narrowed.append(remainder % children[2 * index])
+            if 2 * index + 1 < len(children):
+                narrowed.append(remainder % children[2 * index + 1])
+        remainders = narrowed
+    return [gcd(number, remainder)
+            for number, remainder in zip(numbers, remainders)]
+
+
+def pm1_exponent(bound=2000):
+    # lcm(1..bound), as the product of the largest prime powers
+    # not exceeding the bound.
+    exponent = 1
+    for prime in primes_upto(bound):
+        power = prime
+        while power * prime <= bound:
+            power *= prime
+        exponent *= power
+    return exponent
 
 
 def brent_factor(number, step=1):
@@ -233,6 +305,10 @@ def factor_all(values):
         remainder = strip_small(value, answers[value])
         if remainder > 1:
             pending.append((value, remainder))
+    batch_done = False
+    pm1_tried = set()
+    pm1_rounds = 0
+    exponent = None
     while pending:
         composites = []
         deferred = []
@@ -244,13 +320,82 @@ def factor_all(values):
             elif is_prime(remainder):
                 answers[value].append(remainder)
             elif (power := perfect_power(remainder)) is not None:
-                root, exponent = power
-                deferred.extend([(value, root)] * exponent)
+                root, exponent_power = power
+                deferred.extend([(value, root)] * exponent_power)
             else:
                 composites.append((value, remainder))
         pending = deferred
         if not composites:
             continue
+        # Pre-stages only pay on large remainders: below 2**36
+        # rho collides within about 2**18 steps at worst and
+        # usually far sooner, so small composites go straight
+        # there.  The batch stage also needs enough members for
+        # the shared remainder tree to beat per-number work.
+        big = [(value, remainder) for value, remainder in composites
+               if remainder.bit_length() > 36]
+        if not batch_done and len(big) >= 16:
+            batch_done = True
+            distinct = sorted({remainder for _, remainder in big})
+            common = dict(zip(distinct, batch_small_gcds(distinct)))
+            rest = [(value, remainder)
+                    for value, remainder in composites
+                    if remainder.bit_length() <= 36]
+            for value, remainder in big:
+                divisor = common[remainder]
+                if 1 < divisor < remainder:
+                    pending.append((value, divisor))
+                    pending.append((value, remainder // divisor))
+                else:
+                    rest.append((value, remainder))
+            if pending:
+                pending.extend(rest)
+                continue
+            composites = rest
+            if not composites:
+                continue
+        if pm1_rounds < 2:
+            targets = sorted(
+                {remainder for _, remainder in composites
+                 if remainder.bit_length() > 36
+                 and remainder not in pm1_tried}, reverse=True)
+            if targets:
+                pm1_rounds += 1
+                pm1_tried.update(targets)
+                if exponent is None:
+                    exponent = pm1_exponent()
+                split = {}
+                full_hits = []
+                for start in range(0, len(targets), 8):
+                    group = targets[start:start + 8]
+                    raised = pow(2, exponent, prod(group))
+                    for number in group:
+                        divisor = gcd(raised - 1, number)
+                        if 1 < divisor < number:
+                            split[number] = divisor
+                        elif divisor == number:
+                            # Every prime factor is smooth for
+                            # base 2; a different base usually
+                            # separates them.
+                            full_hits.append(number)
+                if full_hits:
+                    raised = pow(3, exponent, prod(full_hits))
+                    for number in full_hits:
+                        divisor = gcd(raised - 1, number)
+                        if 1 < divisor < number:
+                            split[number] = divisor
+                if split:
+                    rest = []
+                    for value, remainder in composites:
+                        if remainder in split:
+                            divisor = split[remainder]
+                            pending.append((value, divisor))
+                            pending.append(
+                                (value, remainder // divisor))
+                        else:
+                            rest.append((value, remainder))
+                    pending.extend(rest)
+                    continue
         # Group distinct composite remainders, hardest first.
         distinct = sorted({remainder for _, remainder in composites},
                           reverse=True)
@@ -272,11 +417,13 @@ def factor_all(values):
     return result
 
 
-name = os.listdir("/input")[0]
-with open("/input/" + name) as source:
+input_dir = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
+output_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
+name = os.listdir(input_dir)[0]
+with open(os.path.join(input_dir, name)) as source:
     values = [int(token) for token in source.read().split()]
 wanted = values[1:values[0] + 1]
 answers = factor_all(wanted)
 lines = [answers[value] for value in wanted]
-with open("/output/" + name[:-3] + ".out", "w") as target:
+with open(os.path.join(output_dir, name[:-3] + ".out"), "w") as target:
     target.write("\n".join(lines))
